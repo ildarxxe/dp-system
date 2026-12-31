@@ -48,8 +48,8 @@ func (p *Publisher) PublishTask(ctx context.Context, taskID uint, storagePath st
 	confirms := ch.NotifyPublish(make(chan amqp.Confirmation, 1))
 	publishErr := ch.PublishWithContext(
 		ctx,
-		"main_exchange",
-		"task_key",
+		mainExchange,
+		taskKey,
 		false,
 		false,
 		amqp.Publishing{
