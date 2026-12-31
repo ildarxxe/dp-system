@@ -76,10 +76,14 @@ services:
       context: api
       dockerfile: cmd/worker/Dockerfile
     container_name: dev_worker
+    stop_grace_period: 10m
     extra_hosts:
       - "host.docker.internal:host-gateway"
     depends_on:
+      api: { condition: service_started }
+      minio: { condition: service_healthy }
       rabbitmq: { condition: service_healthy }
+      redis: { condition: service_started }
     env_file: .env
     networks:
       - internal_net
