@@ -8,6 +8,17 @@ import (
 	"time"
 )
 
+const (
+	TasksQueue = "media_tasks"
+
+	retryQueue    = "retry_tasks"
+	mainExchange  = "main_exchange"
+	retryExchange = "retry_exchange"
+	taskKey       = "task_key"
+	retryKey      = "retry_key"
+	retryDelayMs  = 5000
+)
+
 func RabbitMQInit(cfg *configs.RabbitConfig, logger *zap.SugaredLogger) *amqp.Connection {
 	var conn *amqp.Connection
 	var err error
@@ -33,30 +44,57 @@ func InitQueues(conn *amqp.Connection, logger *zap.SugaredLogger) {
 	ch, err := conn.Channel()
 	if err != nil {
 		logger.Errorw("Failed to open a channel", "error", err)
+		return
 	}
 	defer ch.Close()
 
-	ch.ExchangeDeclare("main_exchange", "direct", true, false, false, false, nil)
-	ch.ExchangeDeclare("retry_exchange", "direct", true, false, false, false, nil)
+	if err := declareTopology(ch); err != nil {
+		logger.Errorw("Failed to declare queues", "error", err)
+	}
+}
 
-	q, qErr := ch.QueueDeclare("media_tasks", true, false, false, false, amqp.Table{
-		//"x-queue-type":           amqp.QueueTypeQuorum, // минимум 3 узла
-		"x-dead-letter-exchange": "retry_exchange",
-	})
-	if qErr != nil {
-		logger.Errorw("Failed to declare a queue", "error", qErr)
+func declareTopology(ch *amqp.Channel) error {
+	for _, exchange := range []string{mainExchange, retryExchange} {
+		if err := ch.ExchangeDeclare(exchange, "direct", true, false, false, false, nil); err != nil {
+			return err
+		}
 	}
 
-	ch.QueueBind(q.Name, "task_key", "main_exchange", false, nil)
-
-	rq, retryQErr := ch.QueueDeclare("retry_tasks", true, false, false, false, amqp.Table{
-		"x-dead-letter-exchange":    "main_exchange",
-		"x-dead-letter-routing-key": "task_key",
-		"x-message-ttl":             int32(5000),
+	_, err := ch.QueueDeclare(TasksQueue, true, false, false, false, amqp.Table{
+		"x-dead-letter-exchange":    retryExchange,
+		"x-dead-letter-routing-key": retryKey,
 	})
-	if retryQErr != nil {
-		logger.Errorw("Failed to declare a retry queue", "error", retryQErr)
+	if err != nil {
+		return err
+	}
+	if err := ch.QueueBind(TasksQueue, taskKey, mainExchange, false, nil); err != nil {
+		return err
 	}
 
-	ch.QueueBind(rq.Name, "retry_key", "retry_exchange", false, nil)
+	_, err = ch.QueueDeclare(retryQueue, true, false, false, false, amqp.Table{
+		"x-dead-letter-exchange":    mainExchange,
+		"x-dead-letter-routing-key": taskKey,
+		"x-message-ttl":             int32(retryDelayMs),
+	})
+	if err != nil {
+		return err
+	}
+	return ch.QueueBind(retryQueue, retryKey, retryExchange, false, nil)
+}
+
+func RejectedCount(headers amqp.Table) int64 {
+	deaths, ok := headers["x-death"].([]interface{})
+	if !ok {
+		return 0
+	}
+	for _, item := range deaths {
+		death, ok := item.(amqp.Table)
+		if !ok || death["queue"] != TasksQueue || death["reason"] != "rejected" {
+			continue
+		}
+		if count, ok := death["count"].(int64); ok {
+			return count
+		}
+	}
+	return 0
 }
